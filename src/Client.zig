@@ -41,6 +41,8 @@ pub const ApiError = struct {
     message: []const u8,
     retry_after: ?f64 = null,
     timed_out: bool = false,
+    /// False when trying again cannot help, whatever the status.
+    retryable: bool = true,
     /// The parsed response body, so callers can read error codes such as OAuth's "error" field.
     body: std.json.Value = .null,
 };
@@ -164,7 +166,13 @@ fn sendCurl(client: *Client, method: std.http.Method, url: []const u8, body: ?[]
         error.InvalidUrl => client.invalidUrl(url),
         error.TimedOut => client.connectionError(true),
         error.ResponseTooLarge => client.fail(.{ .message = "The response is too large." }),
-        error.Unavailable => client.fail(.{ .message = "Cannot load libcurl." }),
+        error.Unavailable => client.fail(.{
+            .message = if (builtin.os.tag == .linux)
+                "libcurl is not installed. Install it with the package manager of your Linux distribution."
+            else
+                "Cannot load libcurl.",
+            .retryable = false,
+        }),
         error.ConnectionFailed => client.connectionError(false),
     };
     return .{ .status = response.status, .retry_after = response.retry_after, .body = response.body };
@@ -266,6 +274,7 @@ fn stringify(arena: Allocator, value: json.Value) Allocator.Error![]const u8 {
 }
 
 fn shouldRetry(err: ApiError) bool {
+    if (!err.retryable) return false;
     // 409 is a state conflict in this API, so retrying it would not help.
     const status = err.status orelse return true;
     return status == 408 or status == 429 or status >= 500;

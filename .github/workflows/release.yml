@@ -15,10 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-linux-musl, name: linux-x86_64 }
-          - { target: aarch64-linux-musl, name: linux-aarch64 }
-          - { target: arm-linux-musleabihf, name: linux-armv7 }
-          - { target: riscv64-linux-musl, name: linux-riscv64 }
+          # glibc 2.17 is the oldest that Zig supports (2.27 on riscv64), so the binaries run on any
+          # distribution from 2014 on, such as CentOS 7.
+          - { target: x86_64-linux-gnu.2.17, name: linux-x86_64 }
+          - { target: aarch64-linux-gnu.2.17, name: linux-aarch64 }
+          - { target: arm-linux-gnueabihf.2.17, name: linux-armv7 }
+          - { target: riscv64-linux-gnu.2.27, name: linux-riscv64 }
           - { target: x86_64-macos, name: macos-x86_64 }
           - { target: aarch64-macos, name: macos-aarch64 }
           - { target: x86_64-windows, name: windows-x86_64 }

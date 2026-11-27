@@ -1,10 +1,16 @@
-//! HTTP through the system libcurl on macOS: OS updates keep its TLS patched, and leaving out Zig's
-//! TLS halves the binary. Loaded with dlopen, not linked, so the build needs no macOS SDK.
+//! HTTP through the system libcurl on macOS and Linux: OS updates keep its TLS patched, and leaving
+//! out Zig's TLS halves the binary. Loaded with dlopen, not linked, so the build needs no macOS SDK
+//! or curl headers, and on Linux the CLI can say that libcurl is missing.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
-const library_path = "/usr/lib/libcurl.4.dylib";
+const library_paths: []const [:0]const u8 = switch (builtin.os.tag) {
+    .macos => &.{"/usr/lib/libcurl.4.dylib"},
+    // The OpenSSL build on every distribution, then Debian's GnuTLS build.
+    else => &.{ "libcurl.so.4", "libcurl-gnutls.so.4" },
+};
 
 const Handle = opaque {};
 const Slist = opaque {};
@@ -37,6 +43,7 @@ const opt = struct {
     const postfieldsize = 60;
     const nosignal = 99;
     const timeout_ms = 155;
+    const protocols = 181;
     const writefunction = 20011;
     const headerfunction = 20079;
     const protocols_str = 10318;
@@ -50,20 +57,34 @@ const e = struct {
     const write_error = 23;
     const out_of_memory = 27;
     const operation_timedout = 28;
+    const unknown_option = 48;
 };
+const proto_http = 1 << 0;
+const proto_https = 1 << 1;
 
 var api: ?Api = null;
 var load_once = std.once(load);
 
 fn load() void {
-    const lib = std.c.dlopen(library_path, .{ .NOW = true }) orelse return;
+    for (library_paths) |path| {
+        const lib = std.c.dlopen(path, .{ .NOW = true }) orelse continue;
+        if (lookup(lib)) |result| {
+            if (result.global_init(global_all) == e.ok) {
+                api = result;
+                return;
+            }
+        }
+        _ = std.c.dlclose(lib);
+    }
+}
+
+fn lookup(lib: *anyopaque) ?Api {
     var result: Api = undefined;
     inline for (@typeInfo(Api).@"struct".fields) |field| {
-        const symbol = std.c.dlsym(lib, "curl_" ++ field.name) orelse return;
+        const symbol = std.c.dlsym(lib, "curl_" ++ field.name) orelse return null;
         @field(result, field.name) = @ptrCast(@alignCast(symbol));
     }
-    if (result.global_init(global_all) != e.ok) return;
-    api = result;
+    return result;
 }
 
 pub const Request = struct {
@@ -119,12 +140,17 @@ pub const Session = struct {
         const method = try arena.dupeZ(u8, request.method);
 
         try check(c.easy_setopt(handle, opt.url, request.url.ptr));
-        try check(c.easy_setopt(handle, opt.protocols_str, @as([*:0]const u8, "http,https")));
+        // CURLOPT_PROTOCOLS_STR is new in 7.85, so older Linux distributions need the bit mask it replaced.
+        const protocols = c.easy_setopt(handle, opt.protocols_str, @as([*:0]const u8, "http,https"));
+        try check(if (protocols == e.unknown_option)
+            c.easy_setopt(handle, opt.protocols, @as(c_long, proto_http | proto_https))
+        else
+            protocols);
         // Like std.http.Client: ignore proxy env vars, and don't follow redirects so the token stays
         // on this host.
         try check(c.easy_setopt(handle, opt.proxy, @as([*:0]const u8, "")));
         try check(c.easy_setopt(handle, opt.nosignal, @as(c_long, 1)));
-        try check(c.easy_setopt(handle, opt.timeout_ms, @as(c_long, request.timeout_ms)));
+        try check(c.easy_setopt(handle, opt.timeout_ms, @as(c_long, @intCast(@min(request.timeout_ms, std.math.maxInt(c_long))))));
         try check(c.easy_setopt(handle, opt.useragent, request.user_agent.ptr));
         try check(c.easy_setopt(handle, opt.httpheader, headers));
         try check(c.easy_setopt(handle, opt.writefunction, @as(DataCallback, Sink.write)));
