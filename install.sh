@@ -45,6 +45,18 @@ main() {
     *) fatal "unsupported platform: $os $arch" ;;
   esac
 
+  # The Linux binary is linked with glibc, and sends its requests with the system libcurl.
+  if [[ $os == linux ]]; then
+    if compgen -G '/lib/ld-musl-*' >/dev/null; then
+      fatal "Linux distributions based on musl, such as Alpine, are not supported"
+    fi
+    has_libcurl || fatal "libcurl is required; install it with the package manager of your distribution
+  Debian, Ubuntu: sudo apt install libcurl4
+  Fedora, RHEL:   sudo dnf install libcurl
+  openSUSE:       sudo zypper install libcurl4
+  Arch:           sudo pacman -S curl"
+  fi
+
   local version=${REMOTEBROWSER_VERSION:-}
   version=${version#v}
   if [[ -z $version ]]; then
@@ -90,6 +102,20 @@ main() {
     *":$install_dir:"*) ;;
     *) info "Add $install_dir to your PATH to run remotebrowser" ;;
   esac
+}
+
+# Whether the dynamic loader can find libcurl, under one of the names that distributions use.
+has_libcurl() {
+  local ldconfig
+  for ldconfig in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+    if command -v "$ldconfig" >/dev/null; then
+      "$ldconfig" -p 2>/dev/null | grep -qE 'libcurl(-gnutls)?\.so\.4 ' && return 0
+      break
+    fi
+  done
+  # Without ldconfig, look in the usual library directories.
+  compgen -G '/usr/lib*/libcurl.so.4' >/dev/null || compgen -G '/usr/lib*/*/libcurl*.so.4' >/dev/null ||
+    compgen -G '/lib*/*/libcurl*.so.4' >/dev/null
 }
 
 info() {

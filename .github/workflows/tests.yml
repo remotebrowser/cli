@@ -56,7 +56,7 @@ jobs:
           version: 0.15.2
 
       - name: Build
-        run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall -Dstrip=true
+        run: zig build -Dtarget=x86_64-linux-gnu.2.17 -Doptimize=ReleaseSmall -Dstrip=true
 
       - name: Compress with UPX
         run: |

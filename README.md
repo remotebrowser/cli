@@ -4,7 +4,20 @@
 
 ## Install
 
-On Linux, macOS, or FreeBSD:
+On Linux, `remotebrowser` requires libcurl. Most distributions include it, and otherwise it can be installed with the
+package manager:
+
+```bash
+sudo apt install libcurl4        # Debian, Ubuntu
+sudo dnf install libcurl         # Fedora, RHEL, CentOS
+sudo zypper install libcurl4     # openSUSE
+sudo pacman -S curl              # Arch
+```
+
+`remotebrowser` sends its requests with libcurl, so TLS and the CA certificates come from the distribution and get its
+security updates. It also needs glibc: distributions based on musl, such as Alpine, are not supported.
+
+Then, on Linux, macOS, or FreeBSD:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/remotebrowser/cli/main/install.sh | bash
