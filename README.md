@@ -60,7 +60,7 @@ remotebrowser login https://rb.example.com
 ID=$(remotebrowser create --os ubuntu-26.04 --browser chrome --wait)
 remotebrowser list
 remotebrowser get $ID
-remotebrowser connect $ID      # prints the CDP WebSocket URL
+remotebrowser connect $ID
 remotebrowser suspend $ID
 remotebrowser resume $ID
 remotebrowser config set $ID --proxy socks5://proxy.example:1080
@@ -79,20 +79,21 @@ remotebrowser delete $ID
 | `get <id>` (`info`)                  | Show the details of a browser               |
 | `delete <id>...` (`rm`)              | Terminate browsers                          |
 | `suspend <id>...` / `resume <id>...` | Suspend or resume browsers                  |
-| `connect <id>`                       | Print the CDP WebSocket URL                 |
-| `token`                              | Print the login token, for the CDP header   |
+| `connect <id> [--ttl S] [--uses N]`  | Print a short-lived CDP URL                 |
 | `config get <id>`                    | Show the configuration                      |
 | `config set <id> --proxy <url>`      | Change the proxy                            |
 | `config set <id> --no-proxy`         | Remove the proxy                            |
 
 `create` takes `--name`, `--description`, `--os`, `--browser`, `--screen-resolution`, `--screen-scale`, `--proxy`, and `--wait` (wait until the browser is running). Options you leave out use the server's defaults. Every command takes `--json` to print the raw API response. Run `remotebrowser --help`, or `remotebrowser <command> --help`, for details.
 
-The CDP endpoint needs the login token in the `Authorization: Bearer` header. `remotebrowser token` prints it. For example, with Playwright for Python:
+`connect` asks the server for a short-lived CDP URL. By default it works for one connection attempt and expires after 2 hours; `--uses COUNT` allows up to 100 attempts, and `--ttl SECONDS` sets the expiry, up to 86400 (24 hours). Every attempt uses one, whether or not it reaches the browser. Anyone who holds the URL can drive the browser, so keep it out of logs and shell history, and keep both limits as low as your tool allows. Only a starting or running browser can get one. For example, with Playwright for Python:
 
 ```python
-token = subprocess.run(["remotebrowser", "token"], capture_output=True, text=True, check=True).stdout.strip()
-browser = p.chromium.connect_over_cdp(cdp_url, headers={"Authorization": f"Bearer {token}"})
+cdp_url = subprocess.run(["remotebrowser", "connect", browser_id], capture_output=True, text=True, check=True).stdout.strip()
+browser = p.chromium.connect_over_cdp(cdp_url)
 ```
+
+To connect from your own code instead, use the [SDK](https://remotebrowser.ai/sdk/) instead.
 
 ### Exit codes
 
