@@ -320,25 +320,69 @@ test "delete keeps going when one browser fails" {
     );
 }
 
-test "connect prints the CDP URL without a request" {
+test "connect prints the URL of a new handle" {
     var f: Fixture = try .init();
     defer f.deinit();
+    const response =
+        \\{"handle_id":"h7kq2m9xpwa","expires_timestamp":1793836800000,"usage_count":1,"cdp_url":"wss://rb.example/cdp/handle/Hsecret"}
+    ;
+    f.server.respond(.{ .status = 201, .body = response });
+    f.server.respond(.{ .status = 201, .body = response });
     const result = try f.run(&.{ "connect", "B1" });
-    const expected = try std.fmt.allocPrint(f.arena.allocator(), "ws://{s}/api/v1/browsers/B1/cdp\n", .{
-        f.server.url["http://".len..],
-    });
-    try testing.expectEqualStrings(expected, result.out);
-    try testing.expectEqual(0, f.server.requestCount());
-
-    try f.writeCredentials("https://rb.example", future);
-    const secure = try f.run(&.{ "connect", "B1", "--json" });
+    try testing.expectEqual(0, result.code);
+    try testing.expectEqualStrings("wss://rb.example/cdp/handle/Hsecret\n", result.out);
+    const json_result = try f.run(&.{ "connect", "B1", "--json" });
     try testing.expectEqualStrings(
         \\{
-        \\  "browser_id": "B1",
-        \\  "url": "wss://rb.example/api/v1/browsers/B1/cdp"
+        \\  "handle_id": "h7kq2m9xpwa",
+        \\  "expires_timestamp": 1793836800000,
+        \\  "usage_count": 1,
+        \\  "cdp_url": "wss://rb.example/cdp/handle/Hsecret"
         \\}
         \\
-    , secure.out);
+    , json_result.out);
+    try expectCalls(&.{ "POST " ++ base ++ "/B1/handles", "POST " ++ base ++ "/B1/handles" }, try f.calls());
+    try testing.expectEqualStrings("{}", f.server.getRequest(0).body);
+}
+
+test "connect sends --ttl and --uses" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    f.server.respond(.{ .status = 201, .body = "{\"cdp_url\":\"ws://x/cdp/handle/H1\"}" });
+    f.server.respond(.{ .status = 201, .body = "{\"cdp_url\":\"ws://x/cdp/handle/H2\"}" });
+    const both = try f.run(&.{ "connect", "B1", "--ttl", "60", "--uses=3" });
+    try testing.expectEqualStrings("ws://x/cdp/handle/H1\n", both.out);
+    try testing.expectEqualStrings("{\"ttl_seconds\":60,\"usage_count\":3}", f.server.getRequest(0).body);
+    _ = try f.run(&.{ "connect", "B1", "--uses", "5" });
+    try testing.expectEqualStrings("{\"usage_count\":5}", f.server.getRequest(1).body);
+}
+
+test "connect --ttl and --uses need a positive number" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const ttl = try f.run(&.{ "connect", "B1", "--ttl", "0" });
+    try testing.expectEqual(2, ttl.code);
+    try testing.expect(std.mem.endsWith(u8, ttl.err, "error: argument --ttl: must be at least 1\n"));
+    const zero = try f.run(&.{ "connect", "B1", "--uses", "0" });
+    try testing.expectEqual(2, zero.code);
+    try testing.expect(std.mem.endsWith(u8, zero.err, "error: argument --uses: must be at least 1\n"));
+    try testing.expectEqual(0, f.server.requestCount());
+}
+
+test "connect fails for a browser that is not running" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    f.server.respond(.{
+        .status = 409,
+        .body = "{\"error\":\"Only a starting or running browser can have a new handle.\"}",
+    });
+    const result = try f.run(&.{ "connect", "B1" });
+    try testing.expectEqual(1, result.code);
+    try testing.expectEqualStrings("", result.out);
+    try testing.expectEqualStrings(
+        "remotebrowser: 409 Only a starting or running browser can have a new handle.\n",
+        result.err,
+    );
 }
 
 test "config get and set" {
@@ -531,7 +575,6 @@ test "commands use the stored login" {
     try testing.expectEqualStrings("", result.err);
     try testing.expectEqualStrings("Bearer tok", l.server.getRequest(0).header("Authorization").?);
 
-    try testing.expectEqualStrings("tok\n", (try l.run(&.{"token"})).out);
     const status = try l.run(&.{"status"});
     try testing.expectEqual(0, status.code);
     try testing.expectEqualStrings(
@@ -625,7 +668,6 @@ test "an expired login is not used" {
     try testing.expectEqual(1, result.code);
     try testing.expect(std.mem.indexOf(u8, result.err, "expired on 1970-01-01T00:00:01.000Z") != null);
     try testing.expectEqual(0, l.server.requestCount());
-    try testing.expectEqual(1, (try l.run(&.{"token"})).code);
     const status = try l.run(&.{"status"});
     try testing.expectEqual(1, status.code);
     try testing.expect(std.mem.indexOf(u8, status.out, "login, expired 1970-01-01T00:00:01.000Z") != null);
