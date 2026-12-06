@@ -587,6 +587,36 @@ test "login needs an http URL" {
     try testing.expectEqual(0, l.server.requestCount());
 }
 
+test "login needs --allow-http for plain HTTP to another computer" {
+    var l: Fixture = try .initLoggedOut();
+    defer l.deinit();
+    // User info does not make a URL loopback.
+    for ([_][]const u8{ "http://10.0.0.5:8080", "http://127.0.0.1@rb.example", "http://127.rb.example" }) |url| {
+        const result = try l.run(&.{ "login", url });
+        try testing.expectEqual(2, result.code);
+        try testing.expect(std.mem.endsWith(u8, result.err, try l.fmt(
+            "error: argument url: {s} does not use HTTPS, so the token could be read on the network " ++
+                "(use --allow-http to log in anyway)\n",
+            .{url},
+        )));
+    }
+
+    // With the flag, the login goes ahead with a warning; port 1 refuses the connection.
+    const allowed = try l.run(&.{ "login", "--allow-http", "http://0.0.0.0:1" });
+    try testing.expectEqual(1, allowed.code);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        allowed.err,
+        "remotebrowser: warning: http://0.0.0.0:1 does not use HTTPS, so the token can be read on the network.\n",
+    ));
+
+    // A loopback server needs no flag and gets no warning.
+    try queueLogin(l.server, "tok", l.arena.allocator());
+    const local = try l.run(&.{ "login", l.server.url });
+    try testing.expectEqual(0, local.code);
+    try testing.expect(std.mem.indexOf(u8, local.err, "HTTPS") == null);
+}
+
 test "commands use the stored login" {
     var l: Fixture = try .initLoggedOut();
     defer l.deinit();

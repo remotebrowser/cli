@@ -40,6 +40,9 @@ The CLI shows a code and opens the approval page of the server. Check that the p
 code, approve it, and the CLI saves a token. Use `--no-browser` to only print the URL of the page,
 for example over SSH or in a container.
 
+Every command sends the token to the server, so a server on another computer needs HTTPS. To log in to
+one over plain HTTP anyway, such as on a trusted network, add `--allow-http`.
+
 You can log in to several servers. Commands use the current server, which is the last one you
 logged in to or chose with `switch`, and `list` takes a server as its argument:
 
