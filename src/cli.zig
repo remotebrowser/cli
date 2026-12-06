@@ -21,8 +21,10 @@ const epilog =
     \\environment:
     \\  REMOTEBROWSER_CONFIG_DIR  where the login is stored
     \\
-    \\The CDP endpoint printed by "connect" needs the token in the header
-    \\"Authorization: Bearer $(remotebrowser token)".
+    \\The CDP URL printed by "connect" is short-lived, but anyone who holds it
+    \\can drive the browser until it expires or runs out of uses. To
+    \\connect from your own code instead, use the SDK:
+    \\https://remotebrowser.ai/sdk/
     \\
 ;
 
@@ -188,8 +190,24 @@ const commands = [_]Command{
     },
     .{
         .name = "connect",
-        .help = "print the CDP WebSocket URL of a browser",
-        .usage = "[-h] [--json] id",
+        .help = "print a short-lived CDP URL",
+        .usage = "[-h] [--json] [--ttl SECONDS] [--uses COUNT] id",
+        .options = &.{
+            .{
+                .name = "--ttl",
+                .dest = "ttl_seconds",
+                .kind = .int,
+                .metavar = "SECONDS",
+                .help = "seconds until the URL expires (default 7200, at most 86400)",
+            },
+            .{
+                .name = "--uses",
+                .dest = "usage_count",
+                .kind = .int,
+                .metavar = "COUNT",
+                .help = "how many connection attempts the URL allows (default 1, at most 100)",
+            },
+        },
         .positional = "id",
         .handler = connect,
     },
@@ -234,12 +252,6 @@ const commands = [_]Command{
         .positional = "url",
         .positional_help = "base URL of a server you are logged in to",
         .handler = switchServer,
-    },
-    .{
-        .name = "token",
-        .help = "print the token, for the CDP Authorization header",
-        .usage = "[-h] [--json] [--url URL]",
-        .handler = printToken,
     },
     .{
         .name = "config get",
@@ -1018,16 +1030,27 @@ fn changeStatus(cli: *Cli, args: *const Args) Failure!void {
     if (failed) return cli.fail("Could not {s} every browser.", .{action});
 }
 
+/// Asks the server for a handle: a short-lived CDP URL. The limits left out take the server's defaults
+/// (one use within 2 hours), and the server checks their range.
+/// The server shows the URL only in this response.
 fn connect(cli: *Cli, args: *const Args) Failure!void {
     const id = args.positionals.items[0];
-    const path = try cli.browserPath(id, "/cdp");
-    const api = try cli.client();
-    const separator = std.mem.indexOf(u8, api.base_url, "://");
-    const scheme: []const u8 = if (std.mem.startsWith(u8, api.base_url, "https://")) "wss" else "ws";
-    const rest = if (separator) |at| api.base_url[at + 3 ..] else api.base_url;
-    const url = try std.mem.concat(cli.arena, u8, &.{ scheme, "://", rest, path });
-    if (cli.json_output) return cli.printJson(.{ .browser_id = id, .url = url });
-    return cli.line(url);
+    var body: Writer.Allocating = .init(cli.arena);
+    var s: json.Stringify = .{ .writer = &body.writer };
+    try s.beginObject();
+    for ([_][2][]const u8{ .{ "ttl_seconds", "--ttl" }, .{ "usage_count", "--uses" } }) |option| {
+        const text = args.get(option[0]) orelse continue;
+        const value = std.fmt.parseInt(i64, text, 10) catch unreachable;
+        if (value <= 0) return cli.usageError("argument {s}: must be at least 1", .{option[1]});
+        try s.objectField(option[0]);
+        try s.write(value);
+    }
+    try s.endObject();
+
+    const path = try cli.browserPath(id, "/handles");
+    const result = try (try cli.client()).request(.POST, path, body.written());
+    if (cli.json_output) return cli.printJson(result);
+    return cli.line(try cli.stringField(result, "cdp_url"));
 }
 
 fn configGet(cli: *Cli, args: *const Args) Failure!void {
@@ -1230,11 +1253,4 @@ fn showStatus(cli: *Cli, _: *const Args) Failure!void {
     }
     // The exit code tells scripts whether commands would work.
     return cli.checkExpiry(auth orelse return error.Failed);
-}
-
-fn printToken(cli: *Cli, _: *const Args) Failure!void {
-    const auth = try cli.resolveAuth();
-    try cli.checkExpiry(auth);
-    if (cli.json_output) return cli.printJson(.{ .token = auth.token });
-    return cli.line(auth.token);
 }

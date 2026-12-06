@@ -131,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         return self.send_json(201, public(browsers[browser_id]))
 
-      match = re.fullmatch(r"/api/v1/browsers/([^/]+)(/suspend|/resume|/config)?", path)
+      match = re.fullmatch(r"/api/v1/browsers/([^/]+)(/suspend|/resume|/config|/handles)?", path)
       browser = browsers.get(match.group(1)) if match else None
       if browser is None or browser["status"] == "terminated":
         return self.error(404, "Browser not found.")
@@ -154,6 +154,16 @@ class Handler(BaseHTTPRequestHandler):
           return self.error(409, "Only a suspended browser can be resumed.")
         browser["status"] = "running"
         return self.send_json(200, public(browser))
+      if (method, action) == ("POST", "/handles"):
+        if browser["status"] not in ("starting", "running"):
+          return self.error(409, "Only a starting or running browser can have a new handle.")
+        handle_id = f"h{next(ids):010d}"
+        return self.send_json(201, {
+          "handle_id": handle_id,
+          "expires_timestamp": int(time.time() * 1000) + 7200 * 1000,
+          "usage_count": body.get("usage_count", 1),
+          "cdp_url": f"ws://{self.headers.get('Host')}/cdp/handle/H{handle_id}",
+        })
       if action == "/config" and method in ("GET", "PATCH"):
         if method == "PATCH":
           if "proxy" not in body:
