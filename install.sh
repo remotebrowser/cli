@@ -22,7 +22,6 @@ main() {
   case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=macos ;;
-    FreeBSD) os=freebsd ;;
     MINGW* | MSYS* | CYGWIN*) fatal "on Windows, download the zip file from https://github.com/$repo/releases/latest" ;;
     *) fatal "unsupported operating system: $(uname -s)" ;;
   esac
@@ -41,7 +40,7 @@ main() {
   fi
 
   case "$os-$arch" in
-    linux-x86_64 | linux-aarch64 | linux-armv7 | linux-riscv64 | macos-x86_64 | macos-aarch64 | freebsd-x86_64) ;;
+    linux-x86_64 | linux-aarch64 | linux-armv7 | linux-riscv64 | macos-x86_64 | macos-aarch64) ;;
     *) fatal "unsupported platform: $os $arch" ;;
   esac
 

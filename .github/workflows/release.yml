@@ -25,7 +25,6 @@ jobs:
           - { target: aarch64-macos, name: macos-aarch64 }
           - { target: x86_64-windows, name: windows-x86_64 }
           - { target: aarch64-windows, name: windows-aarch64 }
-          - { target: x86_64-freebsd, name: freebsd-x86_64 }
     steps:
       - name: Checkout code
         uses: actions/checkout@v7

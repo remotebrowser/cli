@@ -17,7 +17,7 @@ sudo pacman -S curl              # Arch
 `remotebrowser` sends its requests with libcurl, so TLS and the CA certificates come from the distribution and get its
 security updates. It also needs glibc: distributions based on musl, such as Alpine, are not supported.
 
-Then, on Linux, macOS, or FreeBSD:
+Then, on Linux or macOS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/remotebrowser/cli/main/install.sh | bash
