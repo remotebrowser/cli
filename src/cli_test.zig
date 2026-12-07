@@ -531,7 +531,7 @@ test "login stops when denied" {
 test "login gives up when the code expires" {
     var l: Fixture = try .initLoggedOut();
     defer l.deinit();
-    l.server.respond(.{ .body = "{\"device_code\":\"DC\",\"user_code\":\"C\",\"verification_uri\":\"u\"," ++
+    l.server.respond(.{ .body = "{\"device_code\":\"DC\",\"user_code\":\"C\",\"verification_uri\":\"https://rb.example/a\"," ++
         "\"expires_in\":10,\"interval\":5}" });
     l.server.respond(.{ .status = 400, .body = "{\"error\":\"authorization_pending\"}" });
     l.server.respond(.{ .status = 400, .body = "{\"error\":\"authorization_pending\"}" });
@@ -539,6 +539,29 @@ test "login gives up when the code expires" {
     try testing.expectEqual(1, result.code);
     try testing.expect(std.mem.endsWith(u8, result.err, "The code expired before the login was approved.\n"));
     try testing.expectEqual(3, l.server.requestCount());
+}
+
+test "login refuses an unsafe verification URL" {
+    var l: Fixture = try .initLoggedOut();
+    defer l.deinit();
+    const urls = [_][]const u8{ "file:///etc/passwd", "\\\\\\\\attacker\\\\share\\\\x.exe", "http://evil.example/a" };
+    for (urls, 0..) |url, i| {
+        // The complete URL is checked too, so put the bad URL in each field in turn.
+        const body = if (i % 2 == 0)
+            try l.fmt("{{\"device_code\":\"DC\",\"user_code\":\"C\",\"verification_uri\":\"{s}\"}}", .{url})
+        else
+            try l.fmt("{{\"device_code\":\"DC\",\"user_code\":\"C\",\"verification_uri\":\"https://rb.example/a\"," ++
+                "\"verification_uri_complete\":\"{s}\"}}", .{url});
+        l.server.respond(.{ .body = body });
+        const result = try l.run(&.{ "login", l.server.url });
+        try testing.expectEqual(1, result.code);
+        try testing.expect(std.mem.endsWith(u8, result.err, "on the server itself, are allowed.\n"));
+        try testing.expect(std.mem.indexOf(u8, result.err, "To log in") == null);
+        try testing.expectEqual(null, opened);
+    }
+    // Only the device requests: the CLI never polled for a token.
+    try testing.expectEqual(urls.len, l.server.requestCount());
+    try testing.expectError(error.FileNotFound, l.readStore());
 }
 
 test "login explains a server without login support" {

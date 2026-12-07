@@ -835,6 +835,71 @@ fn writeSecretFile(path: []const u8, data: []const u8) !void {
     try file.finish();
 }
 
+/// Only https, or http to the server itself: the system opener may run anything else, such as a Windows path.
+fn isSafeVerificationUrl(arena: Allocator, url: []const u8, base_url: []const u8) Allocator.Error!bool {
+    for (url) |c| {
+        if (!isUriChar(c)) return false;
+    }
+    const uri = std.Uri.parse(url) catch return false;
+    // Such as https://rb.example@evil.example, which looks like it goes to rb.example.
+    if (uri.user != null or uri.password != null) return false;
+    const host = uri.getHostAlloc(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+
+    const base = std.Uri.parse(base_url) catch return false;
+    if (!std.ascii.eqlIgnoreCase(base.scheme, "http")) return false;
+    const base_host = base.getHostAlloc(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.ascii.eqlIgnoreCase(host, base_host) and (uri.port orelse 80) == (base.port orelse 80);
+}
+
+/// The characters that RFC 3986 allows in a URI, with percent-encoding for the rest.
+fn isUriChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~:/?#[]@!$&'()*+,;=%", c) != null;
+}
+
+test isSafeVerificationUrl {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const server = "http://10.0.0.5:8080";
+    const safe = [_][]const u8{
+        "https://rb.example/activate?code=BDFG-HJKL",
+        "HTTPS://other.example:8443/device",
+        "http://10.0.0.5:8080/activate",
+        "HTTP://10.0.0.5:8080",
+    };
+    for (safe) |url| try std.testing.expect(try isSafeVerificationUrl(arena, url, server));
+    const unsafe = [_][]const u8{
+        "file:///etc/passwd",
+        "C:\\Windows\\System32\\calc.exe",
+        "\\\\attacker\\share\\x.exe",
+        "smb://attacker/share",
+        "javascript:alert(1)",
+        "activate",
+        "/activate",
+        "https:///activate",
+        "https://rb.example@evil.example/",
+        "https://rb.example/a b",
+        "https://rb.example/\x1b[31m",
+        "https://rb.example/\"x",
+        "http://10.0.0.5:9090/activate",
+        "http://10.0.0.6:8080/activate",
+        "http://evil.example/activate",
+    };
+    for (unsafe) |url| try std.testing.expect(!try isSafeVerificationUrl(arena, url, server));
+    // An http server does not make http URLs on other hosts safe, nor does an https one make any http URL safe.
+    try std.testing.expect(!try isSafeVerificationUrl(arena, "http://rb.example/", "https://rb.example"));
+    try std.testing.expect(try isSafeVerificationUrl(arena, "http://localhost/a", "http://LOCALHOST:80"));
+}
+
 fn openUrl(gpa: Allocator, url: []const u8) void {
     const argv: []const []const u8 = switch (@import("builtin").os.tag) {
         .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
@@ -1122,6 +1187,13 @@ fn logIn(cli: *Cli, args: *const Args) Failure!void {
         (if (v == .string) v.string else verification_uri)
     else
         verification_uri;
+    // The URL goes to the system opener, which can also run programs, so check it before showing it.
+    for ([_][]const u8{ verification_uri, open_uri }) |url| {
+        if (!try isSafeVerificationUrl(cli.arena, url, base_url)) {
+            return cli.fail("The server sent an unsafe verification URL. Only https:// URLs, or http:// URLs " ++
+                "on the server itself, are allowed.", .{});
+        }
+    }
     var interval: i64 = @max(intField(start, "interval") orelse 5, 1);
     const expires_in = intField(start, "expires_in") orelse 900;
 
