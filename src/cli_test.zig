@@ -257,6 +257,31 @@ test "rejects an empty browser id" {
     try testing.expectEqual(0, f.server.requestCount());
 }
 
+test "rejects dot segments as browser ids" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const commands = [_][]const []const u8{
+        &.{ "get", "." },
+        &.{ "delete", ".." },
+        &.{ "suspend", ".." },
+        &.{ "resume", "." },
+        &.{ "connect", ".." },
+        &.{ "config", "get", ".." },
+        &.{ "config", "set", "..", "--proxy", "http://p" },
+        // The valid id is not deleted either.
+        &.{ "delete", "B1", ".." },
+    };
+    for (commands) |argv| {
+        const result = try f.run(argv);
+        try testing.expectEqual(2, result.code);
+        try testing.expect(std.mem.startsWith(u8, result.err, "remotebrowser: Invalid browser id: ."));
+    }
+    try testing.expectEqual(0, f.server.requestCount());
+    // Dots inside an id are fine.
+    _ = try f.run(&.{ "get", "..a" });
+    try expectCalls(&.{"GET " ++ base ++ "/..a"}, try f.calls());
+}
+
 test "delete, suspend and resume accept several ids" {
     var f: Fixture = try .init();
     defer f.deinit();

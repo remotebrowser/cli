@@ -749,6 +749,11 @@ const Cli = struct {
             cli.message = "A browser id is required.";
             return error.Invalid;
         }
+        // Escaping keeps dot segments, which resolve to another endpoint (".." in "config set .." hits /api/v1/config).
+        if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) {
+            cli.message = try std.fmt.allocPrint(cli.arena, "Invalid browser id: {s}", .{id});
+            return error.Invalid;
+        }
         const escaped = try Client.escapeSegment(cli.arena, id);
         return std.mem.concat(cli.arena, u8, &.{ "/api/v1/browsers/", escaped, suffix });
     }
@@ -1064,11 +1069,15 @@ fn changeStatus(cli: *Cli, args: *const Args) Failure!void {
     const method: std.http.Method = if (std.mem.eql(u8, action, "delete")) .DELETE else .POST;
     const suffix = if (std.mem.eql(u8, action, "delete")) "" else try std.mem.concat(cli.arena, u8, &.{ "/", action });
 
+    // Check every id first, so an invalid one does not stop the command halfway.
+    const paths = try cli.arena.alloc([]const u8, ids.len);
+    for (ids, paths) |id, *path| path.* = try cli.browserPath(id, suffix);
+
     const api = try cli.client();
     var results: std.ArrayList(json.Value) = .empty;
     var failed = false;
-    for (ids) |id| {
-        const result = api.request(method, try cli.browserPath(id, suffix), null) catch |err| switch (err) {
+    for (ids, paths) |id, path| {
+        const result = api.request(method, path, null) catch |err| switch (err) {
             error.ApiFailed => {
                 if (ids.len == 1) return err;
                 failed = true;

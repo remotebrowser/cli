@@ -316,6 +316,7 @@ fn isTimeout(connection: ?*std.http.Client.Connection) bool {
 }
 
 /// Browser ids come from the user, so encode them to keep values such as "../" from changing the path.
+/// The segments "." and ".." stay as they are, so callers must reject them.
 pub fn escapeSegment(arena: Allocator, segment: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (segment) |c| {
