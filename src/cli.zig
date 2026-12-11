@@ -3,6 +3,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const Client = @import("Client.zig");
+const skill = @import("skill.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -43,6 +44,12 @@ pub const Options = struct {
     poll_interval: f64 = 1.0,
     /// Replaces the waits between retries and status checks; tests use it to skip them.
     sleep: ?*const fn (seconds: f64) void = null,
+    /// Where the coding agents keep their skills. Without it, `skill` needs --dir.
+    home_dir: ?[]const u8 = null,
+    /// For the variables that move the directory of a coding agent, such as CODEX_HOME.
+    env_map: ?*const std.process.EnvMap = null,
+    /// Where `skill install` downloads the skill; tests point it to a fake server.
+    skill_url: []const u8 = skill.default_url,
 };
 
 /// Runs the CLI with the arguments that follow the program name, and returns the exit code:
@@ -95,6 +102,7 @@ const Command = struct {
     many: bool = false,
     /// Whether the positional argument may be left out.
     optional: bool = false,
+    takes_url_option: bool = true,
     handler: *const fn (*Cli, *const Args) Failure!void,
 };
 
@@ -276,6 +284,36 @@ const commands = [_]Command{
         .positional = "id",
         .handler = configSet,
     },
+    .{
+        .name = "skill install",
+        .help = "download the skill and install it for the coding agents on this computer",
+        .usage = "[-h] [--json] [--agent AGENT] [--dir DIR]",
+        .options = &.{ agent_option, dir_option },
+        .takes_url_option = false,
+        .handler = skillInstall,
+    },
+    .{
+        .name = "skill uninstall",
+        .aliases = &.{"skill remove"},
+        .help = "remove the skill from the coding agents on this computer",
+        .usage = "[-h] [--json] [--agent AGENT] [--dir DIR]",
+        .options = &.{ agent_option, dir_option },
+        .takes_url_option = false,
+        .handler = skillUninstall,
+    },
+};
+
+const agent_option: Option = .{
+    .name = "--agent",
+    .dest = "agent",
+    .metavar = "AGENT",
+    .help = skill.agent_names ++ "; may be repeated (default: every agent found)",
+};
+const dir_option: Option = .{
+    .name = "--dir",
+    .dest = "dir",
+    .metavar = "DIR",
+    .help = "a skills directory of another agent; may be repeated",
 };
 
 /// Commands with subcommands, such as "config get".
@@ -283,6 +321,7 @@ const Group = struct { name: []const u8, help: []const u8 };
 
 const groups = [_]Group{
     .{ .name = "config", .help = "show or change the configuration of a browser" },
+    .{ .name = "skill", .help = "install the skill that teaches coding agents to use remotebrowser" },
 };
 
 const group_usage = "[-h] <command> ...";
@@ -333,6 +372,14 @@ const Args = struct {
     fn flag(args: *const Args, dest: []const u8) bool {
         const value = args.get(dest) orelse return false;
         return std.mem.eql(u8, value, "true");
+    }
+
+    fn allValues(args: *const Args, arena: Allocator, dest: []const u8) Allocator.Error![]const []const u8 {
+        var values: std.ArrayList([]const u8) = .empty;
+        for (args.values.items) |item| {
+            if (std.mem.eql(u8, item.dest, dest)) try values.append(arena, item.value);
+        }
+        return values.items;
     }
 };
 
@@ -601,7 +648,7 @@ const Cli = struct {
         try printHelpLine(w, json_option.name, json_option.help);
         // Commands that take the server as their argument do not list --url.
         const takes_url = if (command.positional) |p| std.mem.eql(u8, p, "url") else false;
-        if (!takes_url) try printHelpLine(w, url_option.name ++ " " ++ url_option.metavar, url_option.help);
+        if (command.takes_url_option and !takes_url) try printHelpLine(w, url_option.name ++ " " ++ url_option.metavar, url_option.help);
         for (command.options) |option| {
             const name = if (option.metavar.len == 0)
                 option.name
@@ -1334,4 +1381,105 @@ fn showStatus(cli: *Cli, _: *const Args) Failure!void {
     }
     // The exit code tells scripts whether commands would work.
     return cli.checkExpiry(auth orelse return error.Failed);
+}
+
+const SkillJson = struct { agent: ?[]const u8, path: []const u8 };
+
+fn skillJson(target: skill.Target) SkillJson {
+    return .{ .agent = switch (target.owner) {
+        .agent => |agent| agent.id,
+        .custom_dir => null,
+    }, .path = target.dir };
+}
+
+fn skillTargets(cli: *Cli, args: *const Args, scope: skill.Scope) Failure![]const skill.Target {
+    const env: skill.Env = .{ .home = cli.options.home_dir, .vars = cli.options.env_map };
+    const ids = try args.allValues(cli.arena, "agent");
+    const dirs = try args.allValues(cli.arena, "dir");
+    if (ids.len == 0 and dirs.len == 0) {
+        return skill.agentTargets(cli.arena, env, scope) catch |err| return skillError(cli, err);
+    }
+    var targets: std.ArrayList(skill.Target) = .empty;
+    for (ids) |id| {
+        const agent = skill.findAgent(id) orelse return cli.usageError(
+            "argument --agent: invalid choice: '{s}' (choose from {s})",
+            .{ id, skill.agent_choices },
+        );
+        try targets.append(cli.arena, skill.agentTarget(cli.arena, env, agent) catch |err| return skillError(cli, err));
+    }
+    for (dirs) |dir| {
+        if (dir.len == 0) return cli.usageError("argument --dir: expected a directory", .{});
+        try targets.append(cli.arena, try skill.customTarget(cli.arena, dir));
+    }
+    return targets.items;
+}
+
+fn skillError(cli: *Cli, err: skill.Error) Failure {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoHomeDir => cli.fail("Cannot find the home directory. Use --dir to choose where the skill goes.", .{}),
+    };
+}
+
+fn downloadSkill(cli: *Cli) Failure![]const u8 {
+    const url = cli.options.skill_url;
+    const api = cli.newClient(url, "");
+    const body = api.request(.GET, "", null) catch |err| switch (err) {
+        error.ApiFailed => return cli.fail("Cannot download the skill from {s}: {s}", .{ url, api.errorMessage() }),
+        else => return err,
+    };
+    if (body != .string or !skill.isValid(body.string)) return cli.fail("{s} did not send a valid skill.", .{url});
+    return body.string;
+}
+
+fn tildePath(cli: *Cli, path: []const u8) Allocator.Error![]const u8 {
+    const home = std.mem.trimRight(u8, nonEmpty(cli.options.home_dir) orelse return path, std.fs.path.sep_str);
+    if (home.len == 0 or !std.mem.startsWith(u8, path, home)) return path;
+    const rest = path[home.len..];
+    if (rest.len > 0 and rest[0] != std.fs.path.sep) return path;
+    return std.mem.concat(cli.arena, u8, &.{ "~", rest });
+}
+
+fn printSkillLine(cli: *Cli, verb: []const u8, target: skill.Target) Failure!void {
+    const shown = try tildePath(cli, target.dir);
+    switch (target.owner) {
+        .agent => |agent| try cli.out.print("{s} for {s}: {s}\n", .{ verb, agent.name, shown }),
+        .custom_dir => try cli.out.print("{s}: {s}\n", .{ verb, shown }),
+    }
+    try cli.out.flush();
+}
+
+fn skillInstall(cli: *Cli, args: *const Args) Failure!void {
+    const targets = try skillTargets(cli, args, .installed);
+    if (targets.len == 0) {
+        return cli.fail("Found no coding agent on this computer. Choose one with --agent, or a directory with --dir.", .{});
+    }
+    const text = try downloadSkill(cli);
+    var installed: std.ArrayList(SkillJson) = .empty;
+    var failed = false;
+    for (targets) |target| {
+        skill.install(cli.arena, target, text) catch |err| {
+            failed = true;
+            cli.printError("Cannot write {s}: {t}", .{ try target.filePath(cli.arena), err });
+            continue;
+        };
+        try installed.append(cli.arena, skillJson(target));
+        if (!cli.json_output) try printSkillLine(cli, "Installed", target);
+    }
+    if (cli.json_output) try cli.printJson(installed.items);
+    if (failed) return cli.fail("Could not install the skill for every agent.", .{});
+}
+
+fn skillUninstall(cli: *Cli, args: *const Args) Failure!void {
+    const targets = try skillTargets(cli, args, .every);
+    var removed: std.ArrayList(SkillJson) = .empty;
+    for (targets) |target| {
+        const was_installed = skill.remove(cli.arena, target) catch |err|
+            return cli.fail("Cannot delete {s}: {t}", .{ try target.filePath(cli.arena), err });
+        if (!was_installed) continue;
+        try removed.append(cli.arena, skillJson(target));
+        if (!cli.json_output) try printSkillLine(cli, "Removed", target);
+    }
+    if (cli.json_output) return cli.printJson(removed.items);
+    if (removed.items.len == 0) return cli.line("The skill is not installed.");
 }

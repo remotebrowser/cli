@@ -28,6 +28,25 @@ The script downloads the latest release for your platform, checks its checksum, 
 install a specific version. On Windows, download the zip file from the
 [latest release](https://github.com/remotebrowser/cli/releases/latest).
 
+## Skill for coding agents
+
+The [Remote Browser skill](https://remotebrowser.ai/skills/remote-browser/SKILL.md) teaches coding agents to use
+`remotebrowser`. To install it for every coding agent on this computer:
+
+```bash
+remotebrowser skill install
+```
+
+It downloads the latest skill and installs it for each agent whose directory it finds: Antigravity, Claude Code, Cline,
+Codex, Grok Build, Hermes Agent, OpenCode and Pi. It follows the variables that move an agent, such as `CODEX_HOME` and
+`CLAUDE_CONFIG_DIR`. Run it again to update the skill.
+
+```bash
+remotebrowser skill install --agent codex        # only Codex, even if its directory does not exist yet
+remotebrowser skill install --dir ~/my/skills    # another agent: writes ~/my/skills/remote-browser/SKILL.md
+remotebrowser skill uninstall                    # remove it from every agent (or: skill remove)
+```
+
 ## Log in
 
 Log in once to each server with a web browser:

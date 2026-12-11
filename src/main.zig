@@ -10,6 +10,11 @@ pub fn main() u8 {
     defer std.process.argsFree(gpa, argv);
     const config_dir = configDir(gpa) catch return outOfMemory();
     defer if (config_dir) |value| gpa.free(value);
+    const home_dir = getEnv(gpa, if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") catch
+        return outOfMemory();
+    defer if (home_dir) |value| gpa.free(value);
+    var env_map = std.process.getEnvMap(gpa) catch return outOfMemory();
+    defer env_map.deinit();
     var host_buffer: [256]u8 = undefined;
     const device_name = hostName(&host_buffer);
 
@@ -21,6 +26,8 @@ pub fn main() u8 {
     return cli.run(gpa, args, .{
         .config_dir = config_dir,
         .device_name = device_name,
+        .home_dir = home_dir,
+        .env_map = &env_map,
     }, &out.interface, &err.interface);
 }
 
