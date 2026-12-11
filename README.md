@@ -4,29 +4,22 @@
 
 ## Install
 
-On Linux, `remotebrowser` requires libcurl. Most distributions include it, and otherwise it can be installed with the
-package manager:
-
-```bash
-sudo apt install libcurl4        # Debian, Ubuntu
-sudo dnf install libcurl         # Fedora, RHEL, CentOS
-sudo zypper install libcurl4     # openSUSE
-sudo pacman -S curl              # Arch
-```
-
-`remotebrowser` sends its requests with libcurl, so TLS and the CA certificates come from the distribution and get its
-security updates. It also needs glibc: distributions based on musl, such as Alpine, are not supported.
-
-Then, on Linux or macOS:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/remotebrowser/cli/main/install.sh | bash
-```
-
-The script downloads the latest release for your platform, checks its checksum, and installs `remotebrowser` to
-`~/.local/bin`. Set `REMOTEBROWSER_INSTALL_DIR` to install elsewhere, or `REMOTEBROWSER_VERSION` (such as `0.2.0`) to
-install a specific version. On Windows, download the zip file from the
+On Windows, download the zip file from the
 [latest release](https://github.com/remotebrowser/cli/releases/latest).
+
+On Linux or macOS, run the install script:
+
+```bash
+curl -fsSL https://remotebrowser.ai/install.sh | bash
+```
+
+The script downloads the latest release for your platform, verifies its checksum, and installs `remotebrowser` to
+`~/.local/bin`. To install to another directory, set `REMOTEBROWSER_INSTALL_DIR`. To install a specific version, set
+`REMOTEBROWSER_VERSION`.
+
+On Linux, `remotebrowser` also requires [libcurl](https://curl.se/libcurl). Most distributions include it. If yours
+does not, install it with your package manager. The package name varies by distribution, such as `libcurl` or
+`libcurl4`.
 
 ## Log in
 
