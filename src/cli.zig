@@ -214,7 +214,7 @@ const commands = [_]Command{
     .{
         .name = "login",
         .help = "log in with a web browser",
-        .usage = "[-h] [--days DAYS] [--no-browser] [url]",
+        .usage = "[-h] [--days DAYS] [--no-browser] [--allow-http] [url]",
         .positional = "url",
         .positional_help = "base URL of the server (default: the current login)",
         .optional = true,
@@ -227,6 +227,12 @@ const commands = [_]Command{
                 .help = "how long the login lasts (the server sets the maximum)",
             },
             .{ .name = "--no-browser", .dest = "no_browser", .kind = .flag, .help = "only print the URL" },
+            .{
+                .name = "--allow-http",
+                .dest = "allow_http",
+                .kind = .flag,
+                .help = "log in to a server on another computer without HTTPS",
+            },
         },
         .handler = logIn,
     },
@@ -808,13 +814,22 @@ fn normalizeUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     return result;
 }
 
+/// Whether the URL's host is this computer: localhost, 127.0.0.0/8 or ::1. The URL is parsed, so the user
+/// info in http://127.0.0.1@rb.example or a name such as 127.rb.example does not count.
 fn isLoopback(url: []const u8) bool {
-    const start = (std.mem.indexOf(u8, url, "://") orelse return false) + 3;
-    const end = std.mem.indexOfScalarPos(u8, url, start, '/') orelse url.len;
-    const authority = url[start..end];
-    if (std.mem.startsWith(u8, authority, "[::1]")) return true;
-    const host = authority[0 .. std.mem.lastIndexOfScalar(u8, authority, ':') orelse authority.len];
-    return std.mem.eql(u8, host, "localhost") or std.mem.startsWith(u8, host, "127.");
+    const uri = std.Uri.parse(url) catch return false;
+    var buffer: [std.Uri.host_name_max]u8 = undefined;
+    const raw_host = uri.getHost(&buffer) catch return false;
+    if (std.ascii.eqlIgnoreCase(raw_host, "localhost")) return true;
+    if (std.net.Address.parseIp4(raw_host, 0)) |address| {
+        return std.mem.asBytes(&address.in.sa.addr)[0] == 127;
+    } else |_| {}
+    const host = if (raw_host.len > 2 and raw_host[0] == '[' and raw_host[raw_host.len - 1] == ']')
+        raw_host[1 .. raw_host.len - 1]
+    else
+        raw_host;
+    const address = std.net.Address.parseIp6(host, 0) catch return false;
+    return std.mem.eql(u8, &address.in6.sa.addr, &(.{0} ** 15 ++ .{1}));
 }
 
 test normalizeUrl {
@@ -824,10 +839,28 @@ test normalizeUrl {
     const url = try normalizeUrl(a, "HTTPS://RB.Example:8443/Path/");
     try std.testing.expectEqualStrings("https://rb.example:8443/Path", url);
     try std.testing.expectEqualStrings("http://10.0.0.5", try normalizeUrl(a, "http://10.0.0.5"));
-    try std.testing.expect(isLoopback("http://localhost:8080"));
-    try std.testing.expect(isLoopback("http://127.0.0.1"));
-    try std.testing.expect(isLoopback("http://[::1]:80/x"));
-    try std.testing.expect(!isLoopback("http://10.0.0.5:8080"));
+}
+
+test isLoopback {
+    for ([_][]const u8{
+        "http://localhost:8080",
+        "http://LOCALHOST",
+        "http://127.0.0.1",
+        "http://127.1.2.3:8080/x",
+        "http://[::1]:80/x",
+        "http://[0:0:0:0:0:0:0:1]",
+    }) |url| try std.testing.expect(isLoopback(url));
+    for ([_][]const u8{
+        "http://10.0.0.5:8080",
+        "http://127.0.0.1@rb.example",
+        "http://localhost@rb.example/",
+        "http://127.rb.example",
+        "http://localhost.rb.example",
+        "http://128.0.0.1",
+        "http://[::2]",
+        "http://[::1",
+        "localhost",
+    }) |url| try std.testing.expect(!isLoopback(url));
 }
 
 /// Writes the file with owner-only permissions, and replaces it atomically so a crash
@@ -1174,7 +1207,12 @@ fn logIn(cli: *Cli, args: *const Args) Failure!void {
     }
     const store = try cli.loadStore();
     _ = try cli.credentialsPath();
+    // Every later command sends the token to this server, so plain HTTP needs consent once, here.
     if (std.mem.startsWith(u8, base_url, "http://") and !isLoopback(base_url)) {
+        if (!args.flag("allow_http")) {
+            return cli.usageError("argument url: {s} does not use HTTPS, so the token could be read on the " ++
+                "network (use --allow-http to log in anyway)", .{base_url});
+        }
         cli.printError("warning: {s} does not use HTTPS, so the token can be read on the network.", .{base_url});
     }
 
