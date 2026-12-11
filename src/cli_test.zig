@@ -35,6 +35,8 @@ const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     tmp: std.testing.TmpDir,
     config_dir: []const u8,
+    home_dir: []const u8 = "",
+    env_map: ?*const std.process.EnvMap = null,
 
     /// Logged in to the fake server with the token "tok".
     fn init() !Fixture {
@@ -54,6 +56,8 @@ const Fixture = struct {
         }
         const dir = try tmp.dir.realpathAlloc(f.arena.allocator(), ".");
         f.config_dir = try std.fs.path.join(f.arena.allocator(), &.{ dir, "rb" });
+        f.home_dir = try std.fs.path.join(f.arena.allocator(), &.{ dir, "home" });
+        try tmp.dir.makePath("home");
         return f;
     }
 
@@ -74,7 +78,21 @@ const Fixture = struct {
             .max_retries = 0,
             .poll_interval = 0,
             .sleep = recordSleep,
+            .home_dir = self.home_dir,
+            .env_map = self.env_map,
+            .skill_url = try self.fmt("{s}" ++ skill_path, .{self.server.url}),
         });
+    }
+
+    /// The path of a file or directory in the temporary directory.
+    fn path(self: *Fixture, sub_path: []const u8) ![]const u8 {
+        const dir = try self.tmp.dir.realpathAlloc(self.arena.allocator(), ".");
+        return std.fs.path.join(self.arena.allocator(), &.{ dir, sub_path });
+    }
+
+    fn exists(self: *Fixture, sub_path: []const u8) bool {
+        self.tmp.dir.access(sub_path, .{}) catch return false;
+        return true;
     }
 
     fn calls(self: *Fixture) ![]const []const u8 {
@@ -812,4 +830,163 @@ test "the executable reads the login from REMOTEBROWSER_CONFIG_DIR" {
         .env_map = &env,
     });
     try testing.expectEqual(std.process.Child.Term{ .Exited = 2 }, usage.term);
+}
+
+const skill_path = "/skills/remote-browser/SKILL.md";
+const skill_text = "---\nname: remote-browser\ndescription: Use a Remote Browser.\n---\n\n# Remote Browser\n";
+
+test "skill install writes the skill for every agent found" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("home/.claude");
+    try f.tmp.dir.makePath("home/.config/opencode");
+    try f.tmp.dir.makePath("home/.gemini");
+    f.server.respond(.{ .body = skill_text });
+    const result = try f.run(&.{ "skill", "install" });
+    try testing.expectEqual(0, result.code);
+    try expectCalls(&.{"GET " ++ skill_path}, try f.calls());
+    try testing.expectEqualStrings(
+        "Installed for Claude Code: ~/.claude/skills/remote-browser\n" ++
+            "Installed for OpenCode: ~/.config/opencode/skills/remote-browser\n",
+        result.out,
+    );
+    for ([_][]const u8{ "home/.claude/skills/remote-browser/SKILL.md", "home/.config/opencode/skills/remote-browser/SKILL.md" }) |file| {
+        try testing.expectEqualStrings(skill_text, try f.tmp.dir.readFileAlloc(f.arena.allocator(), file, 4096));
+    }
+    try testing.expect(!f.exists("home/.gemini/config"));
+    try testing.expect(!f.exists("home/.codex"));
+}
+
+test "skill install finds Antigravity by its own directories" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("home/.gemini/antigravity");
+    f.server.respond(.{ .body = skill_text });
+    const result = try f.run(&.{ "skill", "install" });
+    try testing.expectEqual(0, result.code);
+    try testing.expect(f.exists("home/.gemini/config/skills/remote-browser/SKILL.md"));
+}
+
+test "skill install replaces an older skill" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("home/.claude/skills/remote-browser");
+    try f.tmp.dir.writeFile(.{ .sub_path = "home/.claude/skills/remote-browser/SKILL.md", .data = "old" });
+    f.server.respond(.{ .body = skill_text });
+    try testing.expectEqual(0, (try f.run(&.{ "skill", "install" })).code);
+    try testing.expectEqualStrings(skill_text, try f.tmp.dir.readFileAlloc(
+        f.arena.allocator(),
+        "home/.claude/skills/remote-browser/SKILL.md",
+        4096,
+    ));
+}
+
+test "skill install --agent and --dir install where asked, even without the agent" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("home/.claude");
+    f.server.respond(.{ .body = skill_text });
+    const result = try f.run(&.{ "skill", "install", "--agent", "pi", "--dir", try f.path("custom"), "--json" });
+    try testing.expectEqual(0, result.code);
+    try testing.expect(f.exists("home/.pi/agent/skills/remote-browser/SKILL.md"));
+    try testing.expect(f.exists("custom/remote-browser/SKILL.md"));
+    try testing.expect(!f.exists("home/.claude/skills"));
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, f.arena.allocator(), result.out, .{});
+    try testing.expectEqual(2, json.array.items.len);
+    try testing.expectEqualStrings("pi", json.array.items[0].object.get("agent").?.string);
+    try testing.expectEqual(std.json.Value.null, json.array.items[1].object.get("agent").?);
+    try testing.expectEqualStrings(try f.path("custom/remote-browser"), json.array.items[1].object.get("path").?.string);
+}
+
+test "skill install follows the variables that move an agent" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("codex-home");
+    try f.tmp.dir.makePath("xdg/opencode");
+    var env: std.process.EnvMap = .init(gpa);
+    defer env.deinit();
+    try env.put("CODEX_HOME", try f.path("codex-home"));
+    try env.put("XDG_CONFIG_HOME", try f.path("xdg"));
+    try env.put("CLAUDE_CONFIG_DIR", "relative");
+    try f.tmp.dir.makePath("home/.claude");
+    f.env_map = &env;
+    f.server.respond(.{ .body = skill_text });
+    try testing.expectEqual(0, (try f.run(&.{ "skill", "install" })).code);
+    try testing.expect(f.exists("codex-home/skills/remote-browser/SKILL.md"));
+    try testing.expect(f.exists("xdg/opencode/skills/remote-browser/SKILL.md"));
+    try testing.expect(f.exists("home/.claude/skills/remote-browser/SKILL.md"));
+    try testing.expect(!f.exists("home/.codex"));
+}
+
+test "skill install without an agent downloads nothing" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    const result = try f.run(&.{ "skill", "install" });
+    try testing.expectEqual(1, result.code);
+    try testing.expectEqualStrings("remotebrowser: Found no coding agent on this computer. " ++
+        "Choose one with --agent, or a directory with --dir.\n", result.err);
+    try testing.expectEqual(0, f.server.requestCount());
+}
+
+test "skill install writes nothing when the download fails" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("home/.claude");
+    f.server.respond(.{ .status = 404, .body = "Not Found" });
+    f.server.respond(.{ .body = "<!DOCTYPE html><title>Sign in to Wi-Fi</title>" });
+    const missing = try f.run(&.{ "skill", "install" });
+    try testing.expectEqual(1, missing.code);
+    try testing.expectEqualStrings(try f.fmt("remotebrowser: Cannot download the skill from {s}" ++ skill_path ++
+        ": 404 Not Found\n", .{f.server.url}), missing.err);
+    const portal = try f.run(&.{ "skill", "install" });
+    try testing.expectEqual(1, portal.code);
+    try testing.expectEqualStrings(try f.fmt("remotebrowser: {s}" ++ skill_path ++ " did not send a valid skill.\n", .{
+        f.server.url,
+    }), portal.err);
+    try testing.expect(!f.exists("home/.claude/skills"));
+}
+
+test "skill install rejects an unknown agent" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    const result = try f.run(&.{ "skill", "install", "--agent", "vim" });
+    try testing.expectEqual(2, result.code);
+    try testing.expect(std.mem.indexOf(u8, result.err, "invalid choice: 'vim' (choose from 'antigravity', ") != null);
+    try testing.expectEqual(0, f.server.requestCount());
+}
+
+test "skill uninstall removes only the skill" {
+    var f: Fixture = try .initLoggedOut();
+    defer f.deinit();
+    try f.tmp.dir.makePath("home/.claude");
+    try f.tmp.dir.makePath("home/.codex");
+    f.server.respond(.{ .body = skill_text });
+    try testing.expectEqual(0, (try f.run(&.{ "skill", "install" })).code);
+    try f.tmp.dir.writeFile(.{ .sub_path = "home/.codex/skills/remote-browser/notes.md", .data = "mine" });
+    const result = try f.run(&.{ "skill", "uninstall" });
+    try testing.expectEqual(0, result.code);
+    try testing.expectEqualStrings(
+        "Removed for Claude Code: ~/.claude/skills/remote-browser\n" ++
+            "Removed for Codex: ~/.codex/skills/remote-browser\n",
+        result.out,
+    );
+    try testing.expect(!f.exists("home/.claude/skills/remote-browser"));
+    try testing.expect(f.exists("home/.claude/skills"));
+    try testing.expect(f.exists("home/.codex/skills/remote-browser/notes.md"));
+    try testing.expect(!f.exists("home/.codex/skills/remote-browser/SKILL.md"));
+    try testing.expectEqualStrings("The skill is not installed.\n", (try f.run(&.{ "skill", "uninstall" })).out);
+    try testing.expectEqualStrings("[]\n", (try f.run(&.{ "skill", "uninstall", "--json" })).out);
+    try testing.expectEqualStrings("The skill is not installed.\n", (try f.run(&.{ "skill", "remove" })).out);
+}
+
+test "skill commands do not take --url" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const result = try invoke(arena.allocator(), &.{ "skill", "install", "--help" }, .{});
+    try testing.expectEqual(0, result.code);
+    try testing.expect(std.mem.startsWith(u8, result.out, "usage: remotebrowser skill install "));
+    try testing.expect(std.mem.indexOf(u8, result.out, "--url") == null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "claude-code") != null);
+    const group = try invoke(arena.allocator(), &.{ "skill", "--help" }, .{});
+    try testing.expect(std.mem.indexOf(u8, group.out, "uninstall") != null);
 }

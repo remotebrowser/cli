@@ -43,7 +43,15 @@ pub const Options = struct {
     poll_interval: f64 = 1.0,
     /// Replaces the waits between retries and status checks; tests use it to skip them.
     sleep: ?*const fn (seconds: f64) void = null,
+    /// Where the coding agents keep their skills. Without it, `skill` needs --dir.
+    home_dir: ?[]const u8 = null,
+    /// For the variables that move the directory of a coding agent, such as CODEX_HOME.
+    env_map: ?*const std.process.EnvMap = null,
+    /// Where `skill install` downloads the skill; tests point it to a fake server.
+    skill_url: []const u8 = default_skill_url,
 };
+
+pub const default_skill_url = "https://remotebrowser.ai/skills/remote-browser/SKILL.md";
 
 /// Runs the CLI with the arguments that follow the program name, and returns the exit code:
 /// 0 on success, 1 when the API call fails, and 2 for a usage error.
@@ -95,6 +103,7 @@ const Command = struct {
     many: bool = false,
     /// Whether the positional argument may be left out.
     optional: bool = false,
+    takes_url_option: bool = true,
     handler: *const fn (*Cli, *const Args) Failure!void,
 };
 
@@ -276,6 +285,36 @@ const commands = [_]Command{
         .positional = "id",
         .handler = configSet,
     },
+    .{
+        .name = "skill install",
+        .help = "download the skill and install it for the coding agents on this computer",
+        .usage = "[-h] [--json] [--agent AGENT] [--dir DIR]",
+        .options = &.{ agent_option, dir_option },
+        .takes_url_option = false,
+        .handler = skillInstall,
+    },
+    .{
+        .name = "skill uninstall",
+        .aliases = &.{"skill remove"},
+        .help = "remove the skill from the coding agents on this computer",
+        .usage = "[-h] [--json] [--agent AGENT] [--dir DIR]",
+        .options = &.{ agent_option, dir_option },
+        .takes_url_option = false,
+        .handler = skillUninstall,
+    },
+};
+
+const agent_option: Option = .{
+    .name = "--agent",
+    .dest = "agent",
+    .metavar = "AGENT",
+    .help = agent_names ++ "; may be repeated (default: every agent found)",
+};
+const dir_option: Option = .{
+    .name = "--dir",
+    .dest = "dir",
+    .metavar = "DIR",
+    .help = "a skills directory of another agent; may be repeated",
 };
 
 /// Commands with subcommands, such as "config get".
@@ -283,6 +322,7 @@ const Group = struct { name: []const u8, help: []const u8 };
 
 const groups = [_]Group{
     .{ .name = "config", .help = "show or change the configuration of a browser" },
+    .{ .name = "skill", .help = "install the skill that teaches coding agents to use remotebrowser" },
 };
 
 const group_usage = "[-h] <command> ...";
@@ -333,6 +373,14 @@ const Args = struct {
     fn flag(args: *const Args, dest: []const u8) bool {
         const value = args.get(dest) orelse return false;
         return std.mem.eql(u8, value, "true");
+    }
+
+    fn allValues(args: *const Args, arena: Allocator, dest: []const u8) Allocator.Error![]const []const u8 {
+        var values: std.ArrayList([]const u8) = .empty;
+        for (args.values.items) |item| {
+            if (std.mem.eql(u8, item.dest, dest)) try values.append(arena, item.value);
+        }
+        return values.items;
     }
 };
 
@@ -601,7 +649,7 @@ const Cli = struct {
         try printHelpLine(w, json_option.name, json_option.help);
         // Commands that take the server as their argument do not list --url.
         const takes_url = if (command.positional) |p| std.mem.eql(u8, p, "url") else false;
-        if (!takes_url) try printHelpLine(w, url_option.name ++ " " ++ url_option.metavar, url_option.help);
+        if (command.takes_url_option and !takes_url) try printHelpLine(w, url_option.name ++ " " ++ url_option.metavar, url_option.help);
         for (command.options) |option| {
             const name = if (option.metavar.len == 0)
                 option.name
@@ -833,8 +881,12 @@ test normalizeUrl {
 /// Writes the file with owner-only permissions, and replaces it atomically so a crash
 /// never leaves half a token.
 fn writeSecretFile(path: []const u8, data: []const u8) !void {
+    return writeFileAtomic(path, data, 0o600);
+}
+
+fn writeFileAtomic(path: []const u8, data: []const u8, mode: std.fs.File.Mode) !void {
     var buffer: [1024]u8 = undefined;
-    var file = try std.fs.cwd().atomicFile(path, .{ .mode = 0o600, .make_path = true, .write_buffer = &buffer });
+    var file = try std.fs.cwd().atomicFile(path, .{ .mode = mode, .make_path = true, .write_buffer = &buffer });
     defer file.deinit();
     try file.file_writer.interface.writeAll(data);
     try file.finish();
@@ -1334,4 +1386,210 @@ fn showStatus(cli: *Cli, _: *const Args) Failure!void {
     }
     // The exit code tells scripts whether commands would work.
     return cli.checkExpiry(auth orelse return error.Failed);
+}
+
+const Agent = struct {
+    id: []const u8,
+    name: []const u8,
+    home_subdir: []const u8,
+    override: ?EnvOverride = null,
+    install_markers: []const []const u8 = &.{"."},
+    skills_subdir: []const u8 = "skills",
+
+    const EnvOverride = struct { variable: []const u8, subdir: []const u8 = "." };
+};
+
+const agents = [_]Agent{
+    // ~/.gemini is also the directory of Gemini CLI, which does not read ~/.gemini/config/skills.
+    .{
+        .id = "antigravity",
+        .name = "Antigravity",
+        .home_subdir = ".gemini",
+        .install_markers = &.{ "antigravity", "antigravity-ide", "antigravity-cli", "config" },
+        .skills_subdir = "config/skills",
+    },
+    .{ .id = "claude-code", .name = "Claude Code", .home_subdir = ".claude", .override = .{ .variable = "CLAUDE_CONFIG_DIR" } },
+    .{ .id = "cline", .name = "Cline", .home_subdir = ".cline" },
+    .{ .id = "codex", .name = "Codex", .home_subdir = ".codex", .override = .{ .variable = "CODEX_HOME" } },
+    .{ .id = "grok", .name = "Grok Build", .home_subdir = ".grok", .override = .{ .variable = "GROK_HOME" } },
+    .{ .id = "hermes-agent", .name = "Hermes Agent", .home_subdir = ".hermes", .override = .{ .variable = "HERMES_HOME" } },
+    .{ .id = "opencode", .name = "OpenCode", .home_subdir = ".config/opencode", .override = .{ .variable = "XDG_CONFIG_HOME", .subdir = "opencode" } },
+    .{ .id = "pi", .name = "Pi", .home_subdir = ".pi", .skills_subdir = "agent/skills" },
+};
+
+const agent_names = names: {
+    var text: []const u8 = "";
+    for (agents, 0..) |agent, i| {
+        const separator = if (i == 0) "" else if (i == agents.len - 1) " or " else ", ";
+        text = text ++ separator ++ agent.id;
+    }
+    break :names text;
+};
+
+const agent_choices = choices: {
+    var text: []const u8 = "";
+    for (agents, 0..) |agent, i| text = text ++ (if (i == 0) "" else ", ") ++ "'" ++ agent.id ++ "'";
+    break :choices text;
+};
+
+const skill_name = "remote-browser";
+const skill_file = "SKILL.md";
+
+const SkillTarget = struct {
+    owner: union(enum) { agent: *const Agent, custom_dir },
+    dir: []const u8,
+
+    fn jsonValue(target: SkillTarget) SkillJson {
+        return .{ .agent = switch (target.owner) {
+            .agent => |agent| agent.id,
+            .custom_dir => null,
+        }, .path = target.dir };
+    }
+};
+
+const SkillJson = struct { agent: ?[]const u8, path: []const u8 };
+
+fn findAgent(id: []const u8) ?*const Agent {
+    for (&agents) |*agent| {
+        if (std.mem.eql(u8, agent.id, id)) return agent;
+    }
+    return null;
+}
+
+fn isDirectory(path: []const u8) bool {
+    var dir = std.fs.cwd().openDir(path, .{}) catch return false;
+    dir.close();
+    return true;
+}
+
+const AgentScope = enum { installed, every };
+
+fn skillTargets(cli: *Cli, args: *const Args, scope: AgentScope) Failure![]const SkillTarget {
+    var targets: std.ArrayList(SkillTarget) = .empty;
+    const ids = try args.allValues(cli.arena, "agent");
+    const dirs = try args.allValues(cli.arena, "dir");
+    for (ids) |id| {
+        const agent = findAgent(id) orelse
+            return cli.usageError("argument --agent: invalid choice: '{s}' (choose from {s})", .{ id, agent_choices });
+        try targets.append(cli.arena, .{ .owner = .{ .agent = agent }, .dir = try agentSkillDir(cli, agent) });
+    }
+    for (dirs) |dir| {
+        if (dir.len == 0) return cli.usageError("argument --dir: expected a directory", .{});
+        try targets.append(cli.arena, .{ .owner = .custom_dir, .dir = try std.fs.path.join(cli.arena, &.{ dir, skill_name }) });
+    }
+    if (ids.len > 0 or dirs.len > 0) return targets.items;
+
+    for (&agents) |*agent| {
+        if (scope == .installed and !try isInstalled(cli, agent)) continue;
+        try targets.append(cli.arena, .{ .owner = .{ .agent = agent }, .dir = try agentSkillDir(cli, agent) });
+    }
+    return targets.items;
+}
+
+fn agentDir(cli: *Cli, agent: *const Agent) Failure![]const u8 {
+    if (agent.override) |override| {
+        if (cli.options.env_map) |env| {
+            if (nonEmpty(env.get(override.variable))) |value| {
+                // The XDG spec says to ignore a relative path, and the others are no better.
+                if (std.fs.path.isAbsolute(value)) return std.fs.path.join(cli.arena, &.{ value, override.subdir });
+            }
+        }
+    }
+    const home = nonEmpty(cli.options.home_dir) orelse
+        return cli.fail("Cannot find the home directory. Use --dir to choose where the skill goes.", .{});
+    return std.fs.path.join(cli.arena, &.{ home, agent.home_subdir });
+}
+
+fn isInstalled(cli: *Cli, agent: *const Agent) Failure!bool {
+    const dir = try agentDir(cli, agent);
+    for (agent.install_markers) |marker| {
+        if (isDirectory(try std.fs.path.join(cli.arena, &.{ dir, marker }))) return true;
+    }
+    return false;
+}
+
+fn agentSkillDir(cli: *Cli, agent: *const Agent) Failure![]const u8 {
+    return std.fs.path.join(cli.arena, &.{ try agentDir(cli, agent), agent.skills_subdir, skill_name });
+}
+
+fn downloadSkill(cli: *Cli) Failure![]const u8 {
+    const url = cli.options.skill_url;
+    const api = cli.newClient(url, "");
+    const body = api.request(.GET, "", null) catch |err| switch (err) {
+        error.ApiFailed => return cli.fail("Cannot download the skill from {s}: {s}", .{ url, api.errorMessage() }),
+        else => return err,
+    };
+    if (body != .string or !isSkill(body.string)) return cli.fail("{s} did not send a valid skill.", .{url});
+    return body.string;
+}
+
+fn isSkill(text: []const u8) bool {
+    if (!std.mem.startsWith(u8, text, "---\n") and !std.mem.startsWith(u8, text, "---\r\n")) return false;
+    return std.mem.indexOf(u8, text, "\nname: " ++ skill_name) != null;
+}
+
+fn tildePath(cli: *Cli, path: []const u8) Allocator.Error![]const u8 {
+    const home = std.mem.trimRight(u8, nonEmpty(cli.options.home_dir) orelse return path, std.fs.path.sep_str);
+    if (home.len == 0 or !std.mem.startsWith(u8, path, home)) return path;
+    const rest = path[home.len..];
+    if (rest.len > 0 and rest[0] != std.fs.path.sep) return path;
+    return std.mem.concat(cli.arena, u8, &.{ "~", rest });
+}
+
+fn printSkillLine(cli: *Cli, verb: []const u8, target: SkillTarget) Failure!void {
+    const shown = try tildePath(cli, target.dir);
+    switch (target.owner) {
+        .agent => |agent| try cli.out.print("{s} for {s}: {s}\n", .{ verb, agent.name, shown }),
+        .custom_dir => try cli.out.print("{s}: {s}\n", .{ verb, shown }),
+    }
+    try cli.out.flush();
+}
+
+fn skillInstall(cli: *Cli, args: *const Args) Failure!void {
+    const targets = try skillTargets(cli, args, .installed);
+    if (targets.len == 0) {
+        return cli.fail("Found no coding agent on this computer. Choose one with --agent, or a directory with --dir.", .{});
+    }
+    const skill = try downloadSkill(cli);
+    var installed: std.ArrayList(SkillJson) = .empty;
+    var failed = false;
+    for (targets) |target| {
+        const path = try std.fs.path.join(cli.arena, &.{ target.dir, skill_file });
+        writeFileAtomic(path, skill, 0o644) catch |err| {
+            failed = true;
+            cli.printError("Cannot write {s}: {t}", .{ path, err });
+            continue;
+        };
+        try installed.append(cli.arena, target.jsonValue());
+        if (!cli.json_output) try printSkillLine(cli, "Installed", target);
+    }
+    if (cli.json_output) try cli.printJson(installed.items);
+    if (failed) return cli.fail("Could not install the skill for every agent.", .{});
+}
+
+fn skillUninstall(cli: *Cli, args: *const Args) Failure!void {
+    const targets = try skillTargets(cli, args, .every);
+    var removed: std.ArrayList(SkillJson) = .empty;
+    for (targets) |target| {
+        const path = try std.fs.path.join(cli.arena, &.{ target.dir, skill_file });
+        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return cli.fail("Cannot delete {s}: {t}", .{ path, err }),
+        };
+        std.fs.cwd().deleteDir(target.dir) catch |err| switch (err) {
+            error.DirNotEmpty => {},
+            else => return cli.fail("Cannot delete {s}: {t}", .{ target.dir, err }),
+        };
+        try removed.append(cli.arena, target.jsonValue());
+        if (!cli.json_output) try printSkillLine(cli, "Removed", target);
+    }
+    if (cli.json_output) return cli.printJson(removed.items);
+    if (removed.items.len == 0) return cli.line("The skill is not installed.");
+}
+
+test isSkill {
+    try std.testing.expect(isSkill("---\nname: remote-browser\ndescription: x\n---\n"));
+    try std.testing.expect(isSkill("---\r\nname: remote-browser\r\n---\r\n"));
+    try std.testing.expect(!isSkill("<!DOCTYPE html><title>Sign in to Wi-Fi</title>"));
+    try std.testing.expect(!isSkill("---\nname: another-skill\n---\n"));
 }

@@ -101,6 +101,7 @@ main() {
     *":$install_dir:"*) ;;
     *) info "Add $install_dir to your PATH to run remotebrowser" ;;
   esac
+  info "To teach your coding agents to use it, run: remotebrowser skill install"
 }
 
 # Whether the dynamic loader can find libcurl, under one of the names that distributions use.
