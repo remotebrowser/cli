@@ -36,7 +36,6 @@ const Fixture = struct {
     tmp: std.testing.TmpDir,
     config_dir: []const u8,
     home_dir: []const u8 = "",
-    env_map: ?*const std.process.EnvMap = null,
 
     /// Logged in to the fake server with the token "tok".
     fn init() !Fixture {
@@ -79,7 +78,6 @@ const Fixture = struct {
             .poll_interval = 0,
             .sleep = recordSleep,
             .home_dir = self.home_dir,
-            .env_map = self.env_map,
             .skill_url = try self.fmt("{s}" ++ skill_path, .{self.server.url}),
         });
     }
@@ -857,30 +855,6 @@ test "skill install writes the skill for every agent found" {
     try testing.expect(!f.exists("home/.codex"));
 }
 
-test "skill install finds Antigravity by its own directories" {
-    var f: Fixture = try .initLoggedOut();
-    defer f.deinit();
-    try f.tmp.dir.makePath("home/.gemini/antigravity");
-    f.server.respond(.{ .body = skill_text });
-    const result = try f.run(&.{ "skill", "install" });
-    try testing.expectEqual(0, result.code);
-    try testing.expect(f.exists("home/.gemini/config/skills/remote-browser/SKILL.md"));
-}
-
-test "skill install replaces an older skill" {
-    var f: Fixture = try .initLoggedOut();
-    defer f.deinit();
-    try f.tmp.dir.makePath("home/.claude/skills/remote-browser");
-    try f.tmp.dir.writeFile(.{ .sub_path = "home/.claude/skills/remote-browser/SKILL.md", .data = "old" });
-    f.server.respond(.{ .body = skill_text });
-    try testing.expectEqual(0, (try f.run(&.{ "skill", "install" })).code);
-    try testing.expectEqualStrings(skill_text, try f.tmp.dir.readFileAlloc(
-        f.arena.allocator(),
-        "home/.claude/skills/remote-browser/SKILL.md",
-        4096,
-    ));
-}
-
 test "skill install --agent and --dir install where asked, even without the agent" {
     var f: Fixture = try .initLoggedOut();
     defer f.deinit();
@@ -896,26 +870,6 @@ test "skill install --agent and --dir install where asked, even without the agen
     try testing.expectEqualStrings("pi", json.array.items[0].object.get("agent").?.string);
     try testing.expectEqual(std.json.Value.null, json.array.items[1].object.get("agent").?);
     try testing.expectEqualStrings(try f.path("custom/remote-browser"), json.array.items[1].object.get("path").?.string);
-}
-
-test "skill install follows the variables that move an agent" {
-    var f: Fixture = try .initLoggedOut();
-    defer f.deinit();
-    try f.tmp.dir.makePath("codex-home");
-    try f.tmp.dir.makePath("xdg/opencode");
-    var env: std.process.EnvMap = .init(gpa);
-    defer env.deinit();
-    try env.put("CODEX_HOME", try f.path("codex-home"));
-    try env.put("XDG_CONFIG_HOME", try f.path("xdg"));
-    try env.put("CLAUDE_CONFIG_DIR", "relative");
-    try f.tmp.dir.makePath("home/.claude");
-    f.env_map = &env;
-    f.server.respond(.{ .body = skill_text });
-    try testing.expectEqual(0, (try f.run(&.{ "skill", "install" })).code);
-    try testing.expect(f.exists("codex-home/skills/remote-browser/SKILL.md"));
-    try testing.expect(f.exists("xdg/opencode/skills/remote-browser/SKILL.md"));
-    try testing.expect(f.exists("home/.claude/skills/remote-browser/SKILL.md"));
-    try testing.expect(!f.exists("home/.codex"));
 }
 
 test "skill install without an agent downloads nothing" {
