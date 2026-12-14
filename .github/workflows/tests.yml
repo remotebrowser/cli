@@ -25,6 +25,9 @@ jobs:
       - name: Run tests
         run: zig build test --summary all
 
+      - name: Test adding the skill in install.sh
+        run: tests/install_skill.sh
+
   e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

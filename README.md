@@ -17,6 +17,10 @@ The script downloads the latest release for your platform, verifies its checksum
 `~/.local/bin`. To install to another directory, set `REMOTEBROWSER_INSTALL_DIR`. To install a specific version, set
 `REMOTEBROWSER_VERSION`.
 
+The script also adds the Remote Browser skill to the tools it finds, such as Claude Code, Codex and OpenCode. If
+`~/.agents/skills` exists, the tools that read it share one copy there. Run the script again to update the skill. To
+skip this step, set `REMOTEBROWSER_SKIP_SKILL=1`.
+
 On Linux, `remotebrowser` also requires [libcurl](https://curl.se/libcurl). Most distributions include it. If yours
 does not, install it with your package manager. The package name varies by distribution, such as `libcurl` or
 `libcurl4`.

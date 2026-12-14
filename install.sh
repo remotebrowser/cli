@@ -7,6 +7,7 @@
 # Environment variables:
 #   REMOTEBROWSER_INSTALL_DIR  where to put the binary (default: ~/.local/bin)
 #   REMOTEBROWSER_VERSION      a version to install instead of the latest, such as 0.2.0
+#   REMOTEBROWSER_SKIP_SKILL   set to 1 to not add the skill to Claude Code, Codex and the other tools
 
 # Everything is inside main, so a partial download of this script runs nothing.
 main() {
@@ -101,6 +102,10 @@ main() {
     *":$install_dir:"*) ;;
     *) info "Add $install_dir to your PATH to run remotebrowser" ;;
   esac
+
+  if [[ ${REMOTEBROWSER_SKIP_SKILL:-} != 1 ]]; then
+    install_skill
+  fi
 }
 
 # Whether the dynamic loader can find libcurl, under one of the names that distributions use.
@@ -117,6 +122,113 @@ has_libcurl() {
     compgen -G '/lib*/*/libcurl*.so.4' >/dev/null
 }
 
+# The tools that load skills from a directory. Each line: name|the directory that shows the tool is
+# installed|the directory of its skills|"shared" if the tool also reads ~/.agents/skills. To support
+# another tool, add a line.
+skill_targets() {
+  local claude codex grok hermes config
+  claude=$(absolute_or "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude")
+  codex=$(absolute_or "${CODEX_HOME:-}" "$HOME/.codex")
+  grok=$(absolute_or "${GROK_HOME:-}" "$HOME/.grok")
+  hermes=$(absolute_or "${HERMES_HOME:-}" "$HOME/.hermes")
+  config=$(absolute_or "${XDG_CONFIG_HOME:-}" "$HOME/.config")
+  # ~/.gemini is also the directory of Gemini CLI, which does not read ~/.gemini/config/skills.
+  cat <<EOF
+Antigravity|$HOME/.gemini/antigravity|$HOME/.gemini/config/skills|
+Antigravity|$HOME/.gemini/antigravity-ide|$HOME/.gemini/config/skills|
+Antigravity|$HOME/.gemini/antigravity-cli|$HOME/.gemini/config/skills|
+Antigravity|$HOME/.gemini/config|$HOME/.gemini/config/skills|
+Claude Code|$claude|$claude/skills|
+Cline|$HOME/.cline|$HOME/.cline/skills|
+Codex|$codex|$codex/skills|shared
+Grok Build|$grok|$grok/skills|
+Hermes Agent|$hermes|$hermes/skills|
+OpenCode|$config/opencode|$config/opencode/skills|shared
+Pi|$HOME/.pi|$HOME/.pi/agent/skills|shared
+EOF
+}
+
+# The value if it is an absolute path, else the default. The XDG spec says to ignore a relative path.
+absolute_or() {
+  if [[ $1 == /* ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+# Copies the skill into the skills directory of every tool that is installed. If the user already
+# has the shared directory ~/.agents/skills, the tools that read it get one copy there instead. The
+# script never creates ~/.agents. A failure here only warns, because remotebrowser itself is
+# installed by now.
+install_skill() {
+  local url=${REMOTEBROWSER_SKILL_URL:-https://remotebrowser.ai/skills/remote-browser/SKILL.md}
+  local name marker skills shared found="" seen="|" names=() dir message
+  [[ -n ${HOME:-} ]] || return 0
+  local agents=$HOME/.agents/skills
+
+  # Each line of found: the message before the path|the skills directory.
+  while IFS='|' read -r name marker skills shared; do
+    if [[ ! -d $marker ]]; then
+      continue
+    elif [[ $shared == shared && -d $agents ]]; then
+      names+=("$name")
+    elif [[ $seen != *"|$skills|"* ]]; then
+      found+="Added the skill for $name: |$skills"$'\n'
+      seen+="$skills|"
+    fi
+  done < <(skill_targets)
+  if [[ -d $agents ]]; then
+    case ${#names[@]} in
+      0) message="Added the skill to " ;;
+      1) message="Found $(tilde "$agents"), so ${names[0]} shares one copy: " ;;
+      *) message="Found $(tilde "$agents"), so $(join_names "${names[@]}") share one copy: " ;;
+    esac
+    found+="$message|$agents"$'\n'
+  fi
+  if [[ -z $found ]]; then
+    info "To use the skill, install Claude Code, Codex or another tool, then run this script again."
+    return 0
+  fi
+
+  info "Adding the skill (set REMOTEBROWSER_SKIP_SKILL=1 to skip):"
+  dir=$(mktemp -d) || return 0
+  if ! curl -fsSL -o "$dir/SKILL.md" "$url"; then
+    warn "Cannot download the skill from $url"
+  elif [[ $(head -n 1 "$dir/SKILL.md") != "---" ]] || ! grep -q '^name: remote-browser' "$dir/SKILL.md"; then
+    warn "$url did not send a valid skill"
+  else
+    while IFS='|' read -r message skills; do
+      [[ -n $skills ]] || continue
+      if mkdir -p "$skills/remote-browser" && cp "$dir/SKILL.md" "$skills/remote-browser/.SKILL.md.tmp" &&
+        mv -f "$skills/remote-browser/.SKILL.md.tmp" "$skills/remote-browser/SKILL.md"; then
+        info "$message$(tilde "$skills/remote-browser")"
+      else
+        warn "Cannot add the skill to $skills/remote-browser"
+      fi
+    done <<<"$found"
+  fi
+  rm -rf "$dir"
+}
+
+# Joins names as "A and B" or "A, B and C".
+join_names() {
+  local out=$1
+  shift
+  while (($# > 1)); do
+    out+=", $1"
+    shift
+  done
+  printf '%s and %s' "$out" "$1"
+}
+
+tilde() {
+  case $1 in
+    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+warn() {
+  printf 'install.sh: warning: %s\n' "$*" >&2
+}
+
 info() {
   printf '%s\n' "$*"
 }
@@ -125,5 +237,10 @@ fatal() {
   printf 'install.sh: %s\n' "$*" >&2
   exit 1
 }
+
+# tests/install_skill.sh sources this file to test install_skill alone.
+if [[ -n ${BASH_SOURCE[0]:-} && ${BASH_SOURCE[0]} != "$0" ]]; then
+  return 0
+fi
 
 main "$@"
